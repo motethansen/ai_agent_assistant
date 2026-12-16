@@ -9,6 +9,7 @@ Tasks are identified by lines starting with "- LATER" or "- TODO".
 
 import os
 import re
+import time
 import datetime
 from pathlib import Path
 import config
@@ -27,6 +28,17 @@ class LogSeqReader:
         self.pages_dir = self.logseq_dir / "pages"
 
     # ── File helpers ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _listdir(directory: Path, attempts: int = 5) -> list:
+        """List a folder, retrying when iCloud interrupts the call while it fetches the graph."""
+        for attempt in range(attempts):
+            try:
+                return list(directory.iterdir())
+            except InterruptedError:
+                if attempt == attempts - 1:
+                    raise
+                time.sleep(2 ** attempt)
 
     def _read(self, path: Path) -> str:
         try:
@@ -96,7 +108,7 @@ class LogSeqReader:
         if not self.journals_dir.exists():
             return []
         files = sorted(
-            [f for f in self.journals_dir.iterdir()
+            [f for f in self._listdir(self.journals_dir)
              if re.match(r"\d{4}_\d{2}_\d{2}\.md$", f.name)],
             key=lambda f: f.name,
             reverse=True,
@@ -116,7 +128,7 @@ class LogSeqReader:
         if not self.journals_dir.exists():
             return []
         files = sorted(
-            [f for f in self.journals_dir.iterdir()
+            [f for f in self._listdir(self.journals_dir)
              if re.match(r"\d{4}_\d{2}_\d{2}\.md$", f.name)],
             key=lambda f: f.name,
             reverse=True,
@@ -143,7 +155,7 @@ class LogSeqReader:
         if not self.journals_dir.exists():
             return []
         return sorted(
-            [f.stem for f in self.journals_dir.iterdir()
+            [f.stem for f in self._listdir(self.journals_dir)
              if re.match(r"\d{4}_\d{2}_\d{2}\.md$", f.name)],
             reverse=True,
         )
@@ -155,7 +167,7 @@ class LogSeqReader:
         if not self.pages_dir.exists():
             return []
         tasks = []
-        for f in self.pages_dir.iterdir():
+        for f in self._listdir(self.pages_dir):
             if f.suffix == ".md":
                 tasks.extend(self.parse_tasks(self._read(f), source=f"page/{f.stem}"))
         return tasks
@@ -166,7 +178,7 @@ class LogSeqReader:
             return []
         keywords = [w.lower() for w in query.split() if len(w) > 3]
         results = []
-        for f in self.pages_dir.iterdir():
+        for f in self._listdir(self.pages_dir):
             if f.suffix != ".md":
                 continue
             hits = [
@@ -196,7 +208,7 @@ class LogSeqReader:
         if not self.journals_dir.exists():
             return False
         files = sorted(
-            [f for f in self.journals_dir.iterdir()
+            [f for f in self._listdir(self.journals_dir)
              if re.match(r"\d{4}_\d{2}_\d{2}\.md$", f.name)],
             key=lambda f: f.name,
             reverse=True,
