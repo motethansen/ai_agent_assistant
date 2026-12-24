@@ -94,6 +94,7 @@ class LogSeqReader:
 
                 if desc_parts:
                     task["description"] = " | ".join(desc_parts)
+                task["start"], task["end"] = i, j  # 0-based lines, end not included
                 tasks.append(task)
                 i = j
             else:

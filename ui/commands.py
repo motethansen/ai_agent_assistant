@@ -32,7 +32,7 @@ def dispatch(line: str) -> str | None:
         "backlog":         cmd_backlog,
         "add-task":        cmd_add_task,
         "done":            cmd_done,
-        "sync":            cmd_sync,
+        "sync":            lambda a: None if cmd_sync(a) else "[red]Sync had errors, see above[/red]",
         "sync-reminders":  cmd_sync_reminders,
         "notes":           cmd_notes,
         "organise":          cmd_organise,
@@ -144,16 +144,30 @@ def cmd_done(arg: str) -> str:
     return f"Task not found: {arg.strip()}"
 
 
-def cmd_sync(_arg: str) -> None:
-    console.print("[dim]Running LogSeq → Obsidian sync...[/dim]")
+def cmd_sync(_arg: str, dry_run: bool = False) -> bool:
+    """Returns False when the sync failed or finished with errors."""
+    from agents.logseq_import import log
     from agents.sync_agent import run
-    result = run()
-    console.print(
-        f"[green]Sync complete[/green] — "
-        f"{result['tasks_added']} tasks added, "
-        f"{result['notes_added']} note entries, "
-        f"{result['skipped']} skipped"
+    log("Dry run, nothing is written" if dry_run else "Running LogSeq → Obsidian sync")
+    try:
+        r = run(dry_run=dry_run)
+    except Exception as err:  # the message may quote note text, so log the type only
+        log(f"Sync FAILED: {type(err).__name__}")
+        return False
+    if r["locked"]:
+        return True
+    if dry_run:
+        for label, files in (("create", r["created"]), ("change", r["changed"])):
+            for f in files:
+                print(f"  would {label}: {f}")
+    log(
+        f"{'Sync FINISHED WITH ERRORS' if r['errors'] else 'Sync complete'} — "
+        f"{len(r['created'])} files created, {len(r['changed'])} changed, "
+        f"{r['tasks_added']} tasks added, {r['skipped']} already synced, "
+        f"{r['conflicts']} open conflicts, {r['secrets_skipped']} possible secrets skipped, "
+        f"{r['kanban_added']} board cards added, {len(r['errors'])} errors"
     )
+    return not r["errors"]
 
 
 def cmd_kanban(_arg: str) -> str:

@@ -14,6 +14,10 @@ OBSIDIAN_DASHBOARD_FILE=Dashboard.md
 
 # How many recent LogSeq journal days to scan on each sync
 LOGSEQ_JOURNAL_DAYS=2
+# First journal day the LogSeq sync imports (YYYY-MM-DD)
+LOGSEQ_IMPORT_FROM=2026-12-24
+# Pages to leave out of Obsidian, separated by commas
+LOGSEQ_SKIP_PAGES=
 
 # ── LLM routing ───────────────────────────────────────────────────────────────
 # Assign a provider to each task type. Available values:
