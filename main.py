@@ -28,6 +28,7 @@ def main() -> None:
     parser.add_argument("--plan", nargs="?", const="today", metavar="MODE",
                         help="Generate plan (today/week) and exit")
     parser.add_argument("--sync", action="store_true", help="Run LogSeq sync and exit")
+    parser.add_argument("--dry-run", action="store_true", help="With --sync: show what would change")
     parser.add_argument("--status", action="store_true", help="Show system status and exit")
     parser.add_argument("--today", action="store_true", help="Show today's view and exit")
     parser.add_argument("--chat", action="store_true", help="Start in chat mode directly")
@@ -67,7 +68,8 @@ def main() -> None:
 
     if args.sync:
         from ui.commands import cmd_sync
-        cmd_sync("")
+        if not cmd_sync("", dry_run=args.dry_run):
+            sys.exit(1)
         return
 
     if args.today:

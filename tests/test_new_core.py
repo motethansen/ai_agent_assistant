@@ -212,55 +212,6 @@ class TestObsidianVault:
             assert not src.exists()
 
 
-# ── Sync Agent ────────────────────────────────────────────────────────────────
-
-class TestSyncAgent:
-    def test_task_hash_stable(self):
-        from agents.sync_agent import _task_hash
-        task = {"task": "Buy milk", "source": "journal/2026_04_01:5"}
-        h1 = _task_hash(task)
-        h2 = _task_hash(task)
-        assert h1 == h2
-        assert len(h1) == 12
-
-    def test_task_hash_differs_by_task(self):
-        from agents.sync_agent import _task_hash
-        h1 = _task_hash({"task": "Task A", "source": "s"})
-        h2 = _task_hash({"task": "Task B", "source": "s"})
-        assert h1 != h2
-
-    def test_run_deduplicates(self):
-        from agents.sync_agent import run, reset_hashes, _HASH_FILE
-        with tempfile.TemporaryDirectory() as tmpdir:
-            # Patch the hash file location to temp dir
-            test_hash_file = Path(tmpdir) / ".synced_hashes.json"
-            mock_logseq_tasks = [
-                {"task": "Test task", "source": "journal/2026_04_01:1",
-                 "properties": {}, "description": ""},
-            ]
-            with patch("agents.sync_agent._HASH_FILE", test_hash_file), \
-                 patch("agents.sync_agent.LogSeqReader") as MockLS, \
-                 patch("agents.sync_agent.ObsidianVault") as MockVault:
-
-                mock_ls = MagicMock()
-                mock_ls.get_recent_tasks.return_value = mock_logseq_tasks
-                mock_ls.get_all_page_tasks.return_value = []
-                mock_ls.get_recent_notes.return_value = []
-                MockLS.return_value = mock_ls
-
-                mock_vault = MagicMock()
-                mock_vault.read_section.return_value = ""
-                MockVault.return_value = mock_vault
-
-                result1 = run()
-                assert result1["tasks_added"] == 1
-                assert result1["skipped"] == 0
-
-                result2 = run()
-                assert result2["tasks_added"] == 0
-                assert result2["skipped"] == 1
-
-
 # ── Calendar Integration ──────────────────────────────────────────────────────
 
 class TestCalendar:

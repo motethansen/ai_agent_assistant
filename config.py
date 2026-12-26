@@ -3,6 +3,7 @@ Central configuration loader for AI Agent Assistant.
 Reads .config file from the project root. Run install.sh to generate it.
 """
 
+import datetime
 import os
 import sys
 from pathlib import Path
@@ -188,6 +189,16 @@ class sync:
     @staticmethod
     def logseq_journal_days() -> int:
         return get_int("LOGSEQ_JOURNAL_DAYS", 2)
+
+    @staticmethod
+    def logseq_import_from() -> datetime.date:
+        """First journal day the sync imports. Older days are left out."""
+        return datetime.date.fromisoformat(get("LOGSEQ_IMPORT_FROM", "2026-12-24"))
+
+    @staticmethod
+    def logseq_skip_pages() -> list[str]:
+        """Names of LogSeq pages that must not be copied to Obsidian."""
+        return get_list("LOGSEQ_SKIP_PAGES")
 
     @staticmethod
     def interval_minutes() -> int:

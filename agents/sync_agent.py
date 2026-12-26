@@ -2,7 +2,8 @@
 Sync agent — pulls tasks and notes from LogSeq into Obsidian.
 
 Runs automatically every 30 min via launchd (or cron_job.py).
-Uses a hash file to track what has already been synced (no duplicates).
+LATER/TODO items go to the Planner. Other journal text and all pages go to
+000 Inbox (see logseq_import.py). A state file tracks what was synced.
 
 Enrichment pipeline (per task):
   1. URL title fetch  — inserts "Page Title — " before bare URLs
@@ -10,7 +11,6 @@ Enrichment pipeline (per task):
 """
 
 import datetime
-import hashlib
 import json
 import re
 import urllib.request
@@ -20,10 +20,13 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 from integrations.logseq import LogSeqReader
-from integrations.obsidian import ObsidianVault
+from integrations.obsidian import ObsidianVault, _dashboard_rel
+from agents import logseq_import as li
 import config
 
-_HASH_FILE = Path(__file__).parent.parent / "output" / ".synced_hashes.json"
+_OUTPUT = Path(__file__).parent.parent / "output"
+_STATE_FILE = _OUTPUT / ".logseq_import_state.json"
+_LOCK_FILE = _OUTPUT / ".logseq_import.lock"
 
 # ── Regexes ───────────────────────────────────────────────────────────────────
 _URL_RE       = re.compile(r'(https?://\S+)', re.IGNORECASE)
@@ -171,6 +174,9 @@ def _sync_wikilink_page(
         return 0  # already processed this session (also breaks link cycles)
 
     target_file = _find_page_file(logseq, key)
+    if target_file and (li.secret_title(target_file.stem) or
+                        key in {p.lower() for p in config.sync.logseq_skip_pages()}):
+        return 0
     if not target_file:
         return 0  # not a real LogSeq page (just a tag/category ref)
 
@@ -185,6 +191,9 @@ def _sync_wikilink_page(
     # Skip the write if it already exists (don't clobber manual edits), but still
     # recurse into its sub-pages — they may not have been extracted yet.
     if not obs_path.exists():
+        lines = content.splitlines()
+        skip, _ = li.secret_lines(lines)
+        content = "\n".join(ln for n, ln in enumerate(lines) if n not in skip) + "\n"
         header = f"> Synced from LogSeq page: `pages/{target_file.name}`  \n> Sync date: {datetime.date.today()}\n\n"
         vault.write_file(obs_rel, header + content)
         written = 1
@@ -305,6 +314,7 @@ def enrich_task_text(
     fetch_titles: bool = True,
     manual_titles: dict[str, str] | None = None,
     unfetchable: list[tuple[str, str]] | None = None,
+    sync_pages: bool = True,
 ) -> tuple[str, int, int]:
     """
     Enrich a task text string:
@@ -352,7 +362,7 @@ def enrich_task_text(
         url_count += n_manual
 
     # ── 3. Wikilink page sync ─────────────────────────────────────────────────
-    wikilinks = _WIKILINK_RE.findall(text)
+    wikilinks = _WIKILINK_RE.findall(text) if sync_pages else []
     for page_name in wikilinks:
         page_count += _sync_wikilink_page(page_name, logseq, vault, synced_pages)
 
@@ -410,140 +420,114 @@ def _build_task_line(task_text: str, task: dict, date_ref: str) -> str:
     return line
 
 
-# ── Hash helpers ──────────────────────────────────────────────────────────────
-
-def _load_hashes() -> set[str]:
-    try:
-        return set(json.loads(_HASH_FILE.read_text()))
-    except (OSError, json.JSONDecodeError):
-        return set()
-
-
-def _save_hashes(hashes: set[str]) -> None:
-    _HASH_FILE.parent.mkdir(parents=True, exist_ok=True)
-    _HASH_FILE.write_text(json.dumps(sorted(hashes), indent=2))
-
-
-def _task_hash(task: dict) -> str:
-    key = f"{task['task']}|{task['source']}"
-    return hashlib.sha1(key.encode()).hexdigest()[:12]
-
-
 # ── Main run ──────────────────────────────────────────────────────────────────
 
-def run(enrich: bool = True) -> dict:
+def run(enrich: bool = True, dry_run: bool = False) -> dict:
     """
-    Pull new LogSeq tasks and notes into Obsidian.
-    Returns a summary dict: {tasks_added, notes_added, skipped, urls_enriched, pages_synced}.
+    Pull new and changed LogSeq tasks, journal days and pages into Obsidian.
+    With dry_run, nothing is written and no link titles are fetched.
     """
-    logseq = LogSeqReader()
-    vault = ObsidianVault()
-    synced = _load_hashes()
-    today = datetime.date.today()
-    synced_pages: set[str] = set()
+    stats = {"tasks_added": 0, "notes_added": 0, "skipped": 0, "urls_enriched": 0,
+             "pages_synced": 0, "manual_stubs": 0, "kanban_added": 0, "created": [],
+             "changed": [], "conflicts": 0, "secrets_skipped": 0, "errors": [], "locked": False}
+    with li.single_run(_LOCK_FILE) as free:
+        if not free:
+            li.log("Skipped: another sync is still running")
+            stats["locked"] = True
+            return stats
+        return _run(stats, enrich and not dry_run, dry_run)
 
-    stats = {"tasks_added": 0, "notes_added": 0, "skipped": 0,
-             "urls_enriched": 0, "pages_synced": 0, "manual_stubs": 0}
 
-    # User-filled titles for links that can't be auto-fetched (read once per run)
-    manual_titles = load_manual_titles(vault)
-    unfetchable: list[tuple[str, str]] = []
+def _run(stats: dict, enrich: bool, dry_run: bool) -> dict:
+    logseq, vault = LogSeqReader(), ObsidianVault()
+    if not logseq.journals_dir.is_dir():
+        raise FileNotFoundError("LogSeq journals folder not found")
+    if not (vault.vault_dir / li.NOTES_DIR).is_dir():
+        raise FileNotFoundError("Obsidian inbox folder not found")
+
+    first_run = not _STATE_FILE.exists()
+    state = li.load_state(_STATE_FILE)
+    before = json.dumps(state, sort_keys=True)
+    start = config.sync.logseq_import_from()
+    imp = li.Importer(logseq, vault.vault_dir, state, start, dry_run,
+                      config.sync.logseq_skip_pages())
+
+    # ── Journal days and pages ────────────────────────────────────────────────
+    tasks: list[dict] = []
+    old_page_tasks: list[dict] = []
+    for day, path in imp.journals():
+        text = imp.read(path)
+        if text is None:
+            continue
+        imp.import_day(day, path, text)
+        tasks += imp.tasks(path, text, f"journal/{path.stem}")
+    stats["notes_added"] = len(imp.created) + len(imp.changed)
+
+    start_time = datetime.datetime.combine(start, datetime.time()).timestamp()
+    for path in imp.pages():
+        text = imp.read(path)
+        if text is None:
+            continue
+        imp.import_page(path, text)
+        found = imp.tasks(path, text, f"page/{path.stem}")
+        # Tasks on pages last changed before the start date were handled by the old sync.
+        (old_page_tasks if first_run and path.stat().st_mtime < start_time else tasks).extend(found)
+    stats["pages_synced"] = len(imp.created) + len(imp.changed) - stats["notes_added"]
 
     # ── Tasks ─────────────────────────────────────────────────────────────────
-    days = config.sync.logseq_journal_days()
-    tasks = logseq.get_recent_tasks(days=days)
-    page_tasks = logseq.get_all_page_tasks()
-    all_tasks = tasks + page_tasks
-
+    seen = set(state["tasks"]) | {li.task_key(t) for t in old_page_tasks}
+    planner_rel = _dashboard_rel()
+    planner = (vault.read_file(planner_rel) or "").splitlines()
+    manual_titles = load_manual_titles(vault)
+    unfetchable: list[tuple[str, str]] = []
     new_task_lines = []
-    new_hashes = set()
-    for t in all_tasks:
-        h = _task_hash(t)
-        if h in synced:
+    for t in tasks:
+        key = li.task_key(t)
+        if key in seen or not t["task"].strip() or li.in_planner(t, planner):
             stats["skipped"] += 1
+            seen.add(key)
             continue
-
-        task_text = t["task"].strip()
-        if not task_text:
-            stats["skipped"] += 1
-            continue
-
-        # Enrich: fetch URL titles + apply manual overrides + sync wikilink pages
+        seen.add(key)
+        text = t["task"].strip()
         if enrich:
-            task_text, n_urls, n_pages = enrich_task_text(
-                task_text, logseq, vault, synced_pages,
-                manual_titles=manual_titles, unfetchable=unfetchable,
+            text, n_urls, _ = enrich_task_text(
+                text, logseq, vault, set(), manual_titles=manual_titles,
+                unfetchable=unfetchable, sync_pages=False,
             )
             stats["urls_enriched"] += n_urls
-            stats["pages_synced"] += n_pages
-
-        # Build the task line with date reference + LogSeq properties
-        source = t.get("source", "")
-        date_ref = ""
-        dm = re.search(r"journal/(\d{4}_\d{2}_\d{2})", source)
-        if dm:
-            date_ref = dm.group(1).replace("_", "-")
-
-        line = _build_task_line(task_text, t, date_ref)
-
-        new_task_lines.append(line)
-        new_hashes.add(h)
-        stats["tasks_added"] += 1
+        m = re.search(r"journal/(\d{4}_\d{2}_\d{2})", t["source"])
+        new_task_lines.append(_build_task_line(text, t, m.group(1).replace("_", "-") if m else ""))
+    stats["tasks_added"] = len(new_task_lines)
 
     if new_task_lines:
-        section_content = "\n".join(new_task_lines)
-        existing = vault.read_section("inbox")
-        combined = (section_content + "\n\n" + existing).strip() if existing else section_content
-        vault.write_section("inbox", combined)
+        imp.changed.append(planner_rel)
+        if not dry_run:
+            existing = vault.read_section("inbox")
+            vault.write_section("inbox", "\n".join(new_task_lines) + (f"\n\n{existing}" if existing else ""))
 
-    # Add any newly-seen un-fetchable links to the manual-titles worklist
-    stats["manual_stubs"] = record_unfetchable(vault, unfetchable)
+    # ── State, worklist and board ─────────────────────────────────────────────
+    state["tasks"] = sorted(seen)
+    if not dry_run:
+        if json.dumps(state, sort_keys=True) != before or first_run:
+            li.write_atomic(_STATE_FILE, json.dumps(state, indent=1, sort_keys=True))
+        stats["manual_stubs"] = record_unfetchable(vault, unfetchable)
+        try:
+            from agents.kanban_agent import run as kanban_run
+            stats["kanban_added"] = kanban_run(push_inbox=True, push_due=True).get("added", 0)
+        except Exception as err:
+            imp.errors.append(f"kanban refresh failed ({type(err).__name__})")
 
-    # ── Notes (journal entries) ───────────────────────────────────────────────
-    note_entries = logseq.get_recent_notes(days=days)
-    new_note_lines = []
-    for entry in note_entries:
-        h = hashlib.sha1(entry["source"].encode()).hexdigest()[:12]
-        if h in synced:
-            continue
-        new_note_lines.append(f"\n### {entry['date']}")
-        for ln in entry["lines"]:
-            new_note_lines.append(f"- {ln}")
-        new_hashes.add(h)
-        stats["notes_added"] += 1
-
-    if new_note_lines:
-        inbox_rel = f"000 Inbox/{today.isoformat()}-logseq.md"
-        existing_dump = vault.read_file(inbox_rel) or ""
-        dump_content = existing_dump + "\n".join(new_note_lines) + "\n"
-        vault.write_file(inbox_rel, dump_content)
-
-    # Persist hashes
-    _save_hashes(synced | new_hashes)
-
-    # ── Kanban refresh — push new inbox tasks to Queued column ────────────────
-    try:
-        from agents.kanban_agent import run as kanban_run
-        k = kanban_run(push_inbox=True, push_due=True)
-        stats["kanban_added"] = k.get("added", 0)
-    except Exception:
-        stats["kanban_added"] = 0
-
+    for c in imp.conflicts:
+        li.log(f"Conflict, left alone: {c}")
+    for s in imp.secrets:
+        li.log(f"Skipped a possible secret: {s}")
+    for e in imp.errors:
+        li.log(f"ERROR: {e}")
+    stats.update(created=imp.created, changed=imp.changed, errors=imp.errors,
+                 secrets_skipped=len(imp.secrets),
+                 conflicts=sum(1 for k in ("days", "pages") for v in state[k].values() if v.get("conflict")))
     return stats
 
 
-def reset_hashes() -> None:
-    """Clear sync state — next run will re-sync everything. Use with caution."""
-    if _HASH_FILE.exists():
-        _HASH_FILE.unlink()
-
-
 if __name__ == "__main__":
-    result = run()
-    print(
-        f"Sync complete: {result['tasks_added']} tasks, "
-        f"{result['notes_added']} note entries, "
-        f"{result['skipped']} skipped, "
-        f"{result['urls_enriched']} URLs enriched, "
-        f"{result['pages_synced']} pages synced"
-    )
+    print(run())
